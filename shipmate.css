@@ -211,6 +211,16 @@ button.sm-chip:focus-visible { outline: 2px solid var(--text-strong); outline-of
 .sm-card__line { font-size: var(--fs-2xs); color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .sm-card .fm-badge { padding: 3px 6px 2px; box-shadow: 1px 1px 0 var(--edge); }
 
+/* ---- remote workers, on a card and in the drawer ---- */
+.sm-remote { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.sm-remote__w { border-left: 3px solid var(--border-default); padding: 1px 0 1px 6px; min-width: 0; }
+.sm-remote__w.is-waiting { border-left-color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.sm-remote__top { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; min-width: 0; }
+.sm-remote__top .fm-badge { max-width: 100%; white-space: normal; line-height: 1.25; overflow-wrap: anywhere; }
+.sm-remote__title { flex: 1 1 8ch; min-width: 0; font-size: var(--fs-2xs); font-weight: 700; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sm-remote__facts { font-size: var(--fs-2xs); color: var(--text-muted); overflow-wrap: anywhere; }
+.sm-remote--full .sm-remote__title { white-space: normal; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+
 /* ---- view switch and the ship ---- */
 .sm-head { flex-wrap: wrap; }
 .sm-views { display: inline-flex; margin-left: auto; border: 2px solid var(--edge); border-radius: var(--radius-banner); overflow: hidden; box-shadow: var(--shadow-hard-sm); }

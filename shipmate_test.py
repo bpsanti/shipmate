@@ -297,6 +297,129 @@ class TestReaders(Base):
         self.assertEqual(q["TASK-C"], stamp)
 
 
+def record(wid, state, ago=0, now=T0, **extra):
+    doc = {"v": 1, "id": wid, "title": "work %s" % wid, "state": state, "url": "https://remote.example/s/%s" % wid,
+           "account": "acct-r", "pr": None, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - ago)),
+           "source": "a test"}
+    doc.update(extra)
+    return json.dumps(doc)
+
+
+class TestRemoteWorkers(Base):
+    """state/<task>.remote.jsonl, the workers a task runs elsewhere."""
+
+    def read(self, *lines):
+        path = write(os.path.join(self.home, "state", "TASK-A.remote.jsonl"), "".join(l + "\n" for l in lines))
+        return shipmate.read_remote(path, T0)
+
+    def test_the_latest_line_per_id_wins(self):
+        got = self.read(record("a", "working", 900), record("b", "working", 800), record("a", "working", 600),
+                        record("a", "waiting_on_you", 300, title="new title", pr="https://forge.example/o/r/pull/3",
+                               more="ignored"),
+                        record("a", "waiting_on_you", 100, title="newer"))
+        self.assertEqual([w["id"] for w in got], ["a", "b"])                    # in the order they first appear
+        a = got[0]
+        self.assertEqual((a["state"], a["title"], a["pr"], a["account"]), ("waiting_on_you", "newer", None, "acct-r"))
+        self.assertEqual((a["updated_at"], a["since"]), (T0 - 100, T0 - 300))   # waiting since the state began
+        self.assertNotIn("more", a)
+
+    def test_a_malformed_line_is_skipped(self):
+        bad = ["", "not json", "[1]", '"text"', record("a", "done", v=2), record("a", "done", v=True),
+               record("", "done"), record("a", ""), record(7, "done"), record("a", None),
+               record("a", "done", updated_at="yesterday"), record("a", "done", updated_at="2026-01-01T10:00:00"),
+               record("a", "done", updated_at="2026-13-01T10:00:00Z"), "[" * 100000, record("a", "done")[:-5]]
+        got = self.read(record("a", "working", 50), *bad)
+        self.assertEqual([(w["id"], w["state"]) for w in got], [("a", "working")])
+        self.assertEqual(shipmate.read_remote(os.path.join(self.home, "state", "none.remote.jsonl"), T0), [])
+
+    def test_fields_of_the_wrong_kind_are_dropped_and_text_stays_encodable(self):
+        w = self.read(record("a", "working", url="javascript:alert(1)", pr="o/r#3", account=5, title="two\nlines \ud800"))[0]
+        self.assertEqual((w["url"], w["pr"], w["account"], w["title"]), (None, None, None, "two lines ?"))
+
+    def test_an_unknown_state_is_shown_as_written(self):
+        w = self.read(record("a", "Queued_Remotely"))[0]
+        self.assertEqual(w["state"], "Queued_Remotely")
+        for lang in shipmate.LANGS:
+            shipmate.LANG = lang
+            try:
+                self.assertIn(">Queued_Remotely</span>", shipmate.remote_list([w], T0))
+            finally:
+                shipmate.LANG = "en"
+        self.assertEqual(shipmate.remote_label("paused"), "paused")
+
+    def test_a_finished_worker_leaves_an_hour_after_its_last_update(self):
+        got = self.read(record("d", "done", 3600), record("old-d", "done", 3601), record("f", "failed", 3599),
+                        record("old-f", "failed", 7200), record("w", "working", 90000),
+                        record("q", "waiting_on_you", 90000), record("u", "elsewhere", 90000))
+        self.assertEqual([w["id"] for w in got], ["d", "f", "w", "q", "u"])
+
+    def fleet(self):
+        now = time.time()
+        self.meta("TASK-A")
+        write(os.path.join(self.home, "state", "TASK-A.remote.jsonl"), "".join(l + "\n" for l in (
+            record("one", "working", 30, now, title="Build the <thing>"),
+            record("two", "waiting_on_you", 600, now, pr="https://forge.example/o/r/pull/9"),
+            record('odd "id"', "done", 60, now), record("four", "napping", 60, now), "junk")))
+        write(os.path.join(self.home, "state", "gone.remote.jsonl"), record("x", "working", 0, now) + "\n")
+        return shipmate.Panel(self.cfg)
+
+    def test_the_card_and_the_drawer_list_the_workers(self):
+        panel = self.fleet()
+        snap = panel.snapshot()
+        self.assertEqual([a["id"] for a in snap["agents"]], ["TASK-A"])          # a file without a task shows nowhere
+        self.assertEqual(len(snap["agents"][0]["remote"]), 4)
+        board = shipmate.render_blocks(snap)["board"]
+        for text in ("Build the &lt;thing&gt;", "work two", "napping", "waiting for you", "acct-r", "PR #9",
+                     'href="https://remote.example/s/one"', 'href="https://forge.example/o/r/pull/9"'):
+            self.assertIn(text, board)
+        self.assertNotIn("Build the <thing>", board)
+        self.assertEqual(board.count("sm-remote__w is-waiting"), 1)
+        self.assertLess(board.index("work two"), board.index("Build the"))      # who waits for the captain comes first
+        detail = panel.detail("TASK-A")
+        for text in ("Remote workers", "work two", "updated ", 'href="https://remote.example/s/two"'):
+            self.assertIn(text, detail)
+
+    def test_a_task_without_workers_shows_none(self):
+        self.meta("TASK-A")
+        panel = shipmate.Panel(self.cfg)
+        snap = panel.snapshot()
+        self.assertNotIn("sm-remote", shipmate.render_blocks(snap)["board"])
+        self.assertNotIn("Remote workers", panel.detail("TASK-A"))
+
+    def test_each_worker_is_a_hand_on_the_ship(self):
+        panel = self.fleet()
+        snap = panel.snapshot()
+        sc = shipmate.ship_scene(snap)
+        hands = {h["name"]: h for h in sc["hands"] if h.get("remote")}
+        self.assertEqual(len(hands), 4)
+        working, waiting, done, other = (hands[n] for n in ("Build the <thing>", "work two", 'work odd "id"', "work four"))
+        self.assertEqual((working["place"], working["tool"] is not None, working["pace"], working["off"]),
+                         ("deck", True, "busy", False))
+        self.assertEqual((waiting["flag"], waiting["line"] > 0), (True, True))
+        self.assertEqual((done["off"], done["flag"]), (True, False))
+        self.assertEqual((other["place"], other["phase"]), ("hatch", "napping"))
+        self.assertRegex(done["id"], r"^TASK-A~[A-Za-z0-9._-]+$")
+        self.assertIn("acct-r", sc["accounts"])
+        ship = shipmate.block_ship(snap)
+        for h in hands.values():
+            self.assertEqual(ship["ship"].count('data-id="%s" data-stage=' % h["id"]), 1, h["id"])
+        self.assertIn("remote worker of TASK-A", ship["ship"])
+        self.assertIn("PR #9", ship["ship"])
+        self.assertIn("<b>work two</b>", ship["log"])
+        self.assertIn('data-id="%s"' % waiting["id"], ship["log"])
+        drawer = panel.detail(waiting["id"])                                    # its hand opens its task's drawer
+        self.assertIn('href="https://remote.example/s/two"', drawer)
+        self.assertIn('href="https://forge.example/o/r/pull/9"', drawer)
+        self.assertIsNone(panel.detail("gone~x"))
+
+    def test_the_demo_shows_a_task_with_remote_workers(self):
+        panel = shipmate.DemoPanel(0)
+        snap = panel.snapshot()
+        self.assertIn("Repaint the chart legends", shipmate.render_blocks(snap)["board"])
+        self.assertEqual(sum(1 for h in shipmate.ship_scene(snap)["hands"] if h.get("remote")), 3)
+        self.assertIn("Pick the dark palette", panel.detail("DEMO-DARK~palette"))
+
+
 class TestTranscripts(Base):
     def test_tokens_only_after_spawn_once_per_message_with_subagents(self):
         old = Transcript()                       # an earlier task in the same pooled folder
@@ -2368,7 +2491,7 @@ class TestLanguage(unittest.TestCase):
         phrases |= set(shipmate.PLACE_TEXT.values()) | set(shipmate.LANE_NAMES) | set(shipmate.SHIP_PHASES)
         phrases |= set(shipmate.SCOUT_PHASES) | set(shipmate.CREW_TONE) | set(shipmate.CLASSES) | {"unknown", "inferred", "configured"}
         phrases |= {label for _mark, label in shipmate.ANSWER_PILLS.values()} | set(shipmate.ANSWER_MESSAGES.values())
-        phrases |= set(shipmate.CHECKS_TEXT.values())
+        phrases |= set(shipmate.CHECKS_TEXT.values()) | set(shipmate.REMOTE_LABEL.values())
         phrases |= set(shipmate.CLEAR_TEXT.values()) | set(shipmate.CLEAR_LABEL.values())
         phrases |= set(m[1] for m in shipmate.RE_PHRASE.findall(shipmate.asset("shipmate.html")))
         phrases = {p.replace('\\"', '"') for p in phrases if p}

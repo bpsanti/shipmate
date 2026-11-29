@@ -141,6 +141,7 @@ Text read from the home's records (task titles, status lines, hold reasons, note
 | Account bars | `quota-axi --provider claude --full --json --no-credential-refresh`, with `QUOTA_AXI_CLAUDE_PROFILES` set to the non-`ordinary` entries of `config/claude-accounts`, cached 60 s. The bar is the `all_models` effective remaining percentage; the reset is the limiting window's; the projection is quota-axi's runway. Account e-mail and identity are never shown; an account is named by its config directory. |
 | Agent rows | `state/<id>.meta` (project, model, effort, account, worktree, spawn time; the account also colours a hand's neckerchief in the ship view), `state/<id>.status`, `bin/fm-crew-state.sh <id>` (cached 20 s), task titles from `bin/fm-tasks-axi.sh list`. |
 | Agent tokens | The worker's Claude Code transcripts in the worktree's project folder, plus their subagent transcripts. Only messages after the task's spawn count, because a pooled worktree's folder also holds earlier tasks' sessions. Each message counts once (one message is written as several lines). |
+| Remote workers | `state/<id>.remote.jsonl`, written by whatever runs a task's work elsewhere (see [Remote workers](#remote-workers)). |
 | Queue | `bin/fm-tasks-axi.sh list` (held, hold date, blocked-by) and `config/project-capacity` with the live task records that hold a place. |
 | Home lanes | `bin/fm-capacity.sh` (its first `capacity:` line), read at most every 20 s and only when the home has a `config/lane-capacity`; without that file the script sets no target and shipmate does not run it. A queued task nothing else holds waits for a lane (`home lanes n/n`) when it reports no free lane. |
 | How long a queued task has waited for the captain | The `Captain hold set:` time that `bin/fm-captain-hold.sh` writes first in a held task's body, read with `bin/fm-tasks-axi.sh list --state queued --fields held,body` only while some queued task is held; without that line, the day the task was created. |
@@ -151,6 +152,54 @@ Text read from the home's records (task titles, status lines, hold reasons, note
 | Per delivered task | The home's session sheets (`data/fichas/fichas.jsonl`), with the new/cache split recomputed from each sheet's session transcript and its subagents. |
 
 New tokens are input plus cache writes plus output; cache reads are shown apart.
+
+## Remote workers
+
+A task may run its work somewhere else, so that its local session sits idle while the real work happens there.
+shipmate shows those workers when something writes them to the home: any tool that runs work elsewhere can write this format.
+shipmate only reads it.
+
+The file is `state/<task>.remote.jsonl` in the home, next to the task's `state/<task>.status`.
+It holds one JSON object per line and is append-only: each line is a full snapshot of one worker at one moment, and the latest line per `id` wins.
+
+```json
+{"v":1,"id":"w1","title":"Add the export button","state":"working","url":"https://runner.example/jobs/w1","account":"team-a","pr":null,"updated_at":"2026-01-15T14:03:00Z","source":"my-runner"}
+```
+
+| Field | Value |
+| --- | --- |
+| `v` | the number `1` |
+| `id` | string, unique within the task |
+| `title` | string; the `id` is shown when it is empty |
+| `state` | `working`, `waiting_on_you`, `done` or `failed` |
+| `url` | the `https://` page where a person sees the worker, or `null` |
+| `account` | string, or `null` |
+| `pr` | the full `https://` URL of the pull request, or `null` |
+| `updated_at` | when this snapshot was taken, UTC ISO 8601 (`2026-01-15T14:03:00Z`) |
+| `source` | free text naming the writer, informational only |
+
+- A state other than the four is shown as it was written, never guessed.
+- Unknown fields are ignored.
+- A malformed line is skipped, so the worker's earlier line stands: one that is not a JSON object, has another `v`, or lacks an `id`, a `state` or a UTC `updated_at`.
+- A `url` or `pr` that is not an `https://` URL is dropped, and the worker is still shown.
+- `done` and `failed` workers stay for one hour after `updated_at`, then leave the page; the others stay as long as their latest line says so.
+- Workers show only while their task is on the board, that is while it has its `state/<task>.meta`.
+
+A writer appends each line whole, ending in a newline, whenever a worker changes.
+
+On the board, the task's card lists its workers with state, title, account, page link and PR, those in `waiting_on_you` first and marked in red.
+The task's drawer lists them too, with when each was last updated.
+In the ship view each worker is a hand of its own, in the task's project colour and its account's neckerchief:
+
+| Worker state | On the ship |
+| --- | --- |
+| `working` | on deck with a hammer, a mop or a broom |
+| `waiting_on_you` | in the captain's cabin with a red flag, in line since it began to wait |
+| `done`, `failed` | resting on deck, off duty |
+| any other | under a question mark, like a hand whose phase is unknown |
+
+A click on that hand opens the task's drawer.
+A waiting worker has no answer form: it is answered on its own page.
 
 ## The context window
 
@@ -196,6 +245,7 @@ Apart from the answer form described below, everything in it is read-only and co
 | Title and the captain's intent | the backlog title, and the `Captain's intent` section of `data/<task>/brief.md` |
 | Phase timeline with the time of each milestone | the same evidence as the card's phase: spawn time, first edit or commit in the worktree, PR URL, first CI read, `done` |
 | Latest status lines | the last 8 lines of `state/<task>.status`, newest first |
+| Remote workers | `state/<task>.remote.jsonl` (see [Remote workers](#remote-workers)) |
 | PR with its state and checks | `gh pr view <url> --json state,isDraft,statusCheckRollup`, read when a drawer opens, and in the background for every ship agent with its PR open, at most every 120 s per PR in all (GitHub PRs only); a page never waits for that background read |
 | Project, model, effort, account, harness | `state/<task>.meta` |
 | Tokens, and the worker's context against its window | the task's transcripts, as on the card; the window is inferred like firstmate's |
