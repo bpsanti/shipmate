@@ -10,9 +10,11 @@ refresh:
                 growth, compactions, warning past a threshold) and each Claude
                 account's quota (quota-axi, cached 60 s), tightest first
   detail drawer facts behind any card: the captain's intent from the brief, phase
-                timeline, latest status lines, PR checks (cached), tokens, context,
+                timeline, latest status lines, remote workers, PR checks (cached), tokens, context,
                 idle time, report link; for an item waiting on the captain, a form to
                 answer the decision and the answers sent with firstmate's replies
+  remote        workers a task runs elsewhere, read from state/<id>.remote.jsonl: listed on the
+                task's card and drawer, and drawn as hands on the ship
   usage         tokens per day and per delivered task, folded under the board
   ship view     the same snapshot drawn as one ship, cut away, that zooms and pans: agents
                 as hands whose place on board is their phase (switch with "Ship" in the header)
@@ -759,6 +761,7 @@ def live_agents(cfg, index, crew_cache, backlog_by_id):
             "context": ctx, "context_limit": window if ctx is not None else None, "context_how": window_how,
             "last_activity": max((fd.last for fd in fds if fd.last), default=None),
             "decisions": open_decisions(status),
+            "remote": read_remote(os.path.join(cfg.home, "state", tid + ".remote.jsonl"), time.time()),
         })
     return out
 
@@ -776,6 +779,75 @@ def open_decisions(status):
         elif s["state"] == "resolved":
             open_ = [o for o in open_ if o.get("key") != s.get("key")]
     return open_
+
+
+# ---------------------------------------------------------------- remote workers
+#
+# A task may run its work elsewhere. Whatever runs it appends to state/<id>.remote.jsonl one JSON
+# object per line, each a full snapshot of one worker; the README documents the format. shipmate
+# knows only that format, never who wrote it.
+
+REMOTE_LABEL = {"working": "working", "waiting_on_you": "waiting for you", "done": "done", "failed": "failed"}
+REMOTE_TONE = {"working": "online", "waiting_on_you": "danger", "done": "info", "failed": "danger"}
+REMOTE_FINISHED = ("done", "failed")
+REMOTE_LINGER = 3600        # seconds a finished worker stays on the page after its last update
+REMOTE_TEXT = 200           # characters kept of a worker's title, account, state and id
+RE_UTC = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?(?:Z|\+00:00)$")
+
+
+def remote_text(v):
+    """A string of a record on one line, bounded and safe to encode; "" for anything else."""
+    if not isinstance(v, str):
+        return ""
+    v = v.encode("utf-8", "replace").decode("utf-8")        # JSON can carry a lone surrogate
+    return " ".join(v.split())[:REMOTE_TEXT]
+
+
+def remote_url(v):
+    return v if isinstance(v, str) and re.match(r"^https://[^\s\x00-\x1f\ud800-\udfff]{1,2000}$", v) else None
+
+
+def remote_record(line):
+    """One line of a remote file as a worker, or None for a malformed one: not a JSON object, not
+    version 1, or without an id, a state or a UTC updated_at."""
+    try:
+        doc = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict) or type(doc.get("v")) is not int or doc["v"] != 1:
+        return None
+    wid, state, stamp = remote_text(doc.get("id")), remote_text(doc.get("state")), doc.get("updated_at")
+    m = RE_UTC.match(stamp) if isinstance(stamp, str) else None
+    updated = parse_ts(m.group(1) + "+00:00") if m else None
+    if not wid or not state or updated is None:
+        return None
+    return {"id": wid, "title": remote_text(doc.get("title")), "state": state, "url": remote_url(doc.get("url")),
+            "account": remote_text(doc.get("account")) or None, "pr": remote_url(doc.get("pr")), "updated_at": updated}
+
+
+def read_remote(path, now):
+    """The workers of one state/<id>.remote.jsonl, in the order they first appear: the latest line
+    per id wins, `since` is when its present state began, and a finished one leaves REMOTE_LINGER
+    after its last update."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().split("\n")
+    except OSError:
+        return []
+    by = {}
+    for line in lines:
+        w = remote_record(line)
+        if w is None:
+            continue
+        was = by.get(w["id"])
+        w["since"] = was["since"] if was and was["state"] == w["state"] else w["updated_at"]
+        by[w["id"]] = w
+    return [w for w in by.values() if w["state"] not in REMOTE_FINISHED or now - w["updated_at"] <= REMOTE_LINGER]
+
+
+def remote_label(state):
+    """A known state in the page's words; an unknown one as it was written."""
+    return tr(REMOTE_LABEL[state]) if state in REMOTE_LABEL else state
 
 
 # ---------------------------------------------------------------- queue
@@ -1990,7 +2062,9 @@ class Panel:
         return snap
 
     def detail(self, tid):
-        """HTML for one card's detail drawer, or None when the id is on no card."""
+        """HTML for one card's detail drawer, or None when the id is on no card. A remote worker's
+        hand on the ship (`<task>~<worker>`) opens its task's drawer."""
+        tid = tid.partition("~")[0]
         if not valid_id(tid):
             return None
         snap = self.recent()
@@ -2236,6 +2310,8 @@ PT_BR = {
     "%d tasks delivered in the last %d days%s": "%d tarefas entregues nos últimos %d dias%s",
     "The ship: %s": "O navio: %s", "no project aboard": "nenhum projeto a bordo",
     "scouts": "batedores", "off duty": "de folga", "waiting for you": "esperando você",
+    "Remote workers": "Trabalhadores remotos", "open page": "abrir página", "updated %s": "atualizado %s",
+    "a remote worker waits for you": "um trabalhador remoto espera você", "remote worker of %s": "trabalhador remoto de %s",
     "in the crow's nest with a spyglass: reading the code and planning before it builds":
         "na gávea com a luneta: lendo o código e planejando antes de construir",
     "on deck with a hammer, a mop or a broom: making the change": "no convés com o martelo, o esfregão ou a vassoura: fazendo a mudança",
@@ -2251,7 +2327,8 @@ PT_BR = {
     "under a question mark: no sign of its phase yet": "sob um ponto de interrogação: ainda sem sinal da fase",
     "in a skiff: rowing out to explore, back with the map, then moored at the pier with the report":
         "num bote: rema para explorar, volta com o mapa e atraca no cais com o relatório",
-    "sitting with the dice: paused, or quiet for a while": "sentado com os dados: pausado, ou quieto há um tempo",
+    "sitting with the dice: paused, quiet for a while, or a remote worker that finished or failed":
+        "sentado com os dados: pausado, quieto há um tempo, ou um trabalhador remoto que terminou ou falhou",
     "waiting for a slot": "esperando vaga", "ready to board": "pronta para embarcar", "waiting for a task": "esperando uma tarefa",
     "held until a date": "segura até uma data",
     "at a card table on the pier, or at the tavern bench when queued before today: waits for a free build slot or lane":
@@ -2714,6 +2791,30 @@ def lane_of(a):
     return a["phase"] if a["kind"] != "scout" else {0: 0, 1: 1, 2: 4}[a["phase"]]
 
 
+def remote_list(workers, now, full=False):
+    """The remote workers of one task, those waiting for the captain first: state, title, account,
+    page and PR; in the drawer (`full`) also when each was last updated."""
+    if not workers:
+        return ""
+    rows = []
+    for w in sorted(workers, key=lambda w: w["state"] != "waiting_on_you"):
+        title = w["title"] or w["id"]
+        facts = [esc(w["account"])] if w["account"] else []
+        if w["url"]:
+            facts.append(link(w["url"], tr("open page")))
+        if w["pr"]:
+            facts.append(link(w["pr"], pr_text(w["pr"])))
+        if full:
+            facts.append(esc(tr("updated %s") % fmt_when(w["updated_at"], now)))
+        rows.append('<li class="sm-remote__w%s"><div class="sm-remote__top">%s<span class="sm-remote__title" title="%s">%s</span></div>'
+                    '<div class="sm-remote__facts">%s</div></li>'
+                    % (" is-waiting" if w["state"] == "waiting_on_you" else "",
+                       badge(remote_label(w["state"]), REMOTE_TONE.get(w["state"], "neutral")), esc(title), esc(title),
+                       " · ".join(facts)))
+    return '<ul class="sm-remote%s" aria-label="%s">%s</ul>' % (" sm-remote--full" if full else "", esc(tr("Remote workers")),
+                                                           "".join(rows))
+
+
 def agent_card(a, now, mark=None):
     tok = a["tokens"]
     meta = " · ".join(x for x in (a["project"], a["model"], a["account"]) if x)
@@ -2725,10 +2826,10 @@ def agent_card(a, now, mark=None):
             '<div class="sm-card__title" title="%s">%s</div>%s'
             '<div class="sm-card__line" title="%s">%s</div>'
             '<div class="sm-card__line">%s%s</div>'
-            '<div class="sm-card__line sm-mono">%s</div></article>'
+            '<div class="sm-card__line sm-mono">%s</div>%s</article>'
             % (esc(a["id"]), esc(tr("%s: details") % a["id"]), esc(a["id"]), badge(tr(a["crew"]), CREW_TONE.get(a["crew"], "neutral")),
                esc(title), esc(title), '<div class="sm-card__ans">%s</div>' % answer_pill(mark) if mark else "", esc(meta), esc(meta), esc(since),
-               (" · " + link(a["pr"], pr_text(a["pr"]))) if a["pr"] else "", esc(toks)))
+               (" · " + link(a["pr"], pr_text(a["pr"]))) if a["pr"] else "", esc(toks), remote_list(a.get("remote"), now)))
 
 
 def queue_card(q, mark=None):
@@ -2934,7 +3035,7 @@ def render_agent_detail(a, intent, status, checks, reports, now, answer=""):
     phase = tr(a["phases"][a["phase"]]) if a["phase"] is not None else tr("unknown")
     return (
         '<div class="sm-dhead"><span class="sm-id">%s</span>%s</div><h2 class="sm-dtitle">%s</h2>%s'
-        '<div class="sm-facts">%s</div>'
+        '<div class="sm-facts">%s</div>%s'
         '<h3>%s</h3>%s<div class="sm-faint">%s</div>'
         '<h3>%s</h3><div>%s</div>'
         '<h3>%s</h3><div>%s</div>'
@@ -2947,6 +3048,7 @@ def render_agent_detail(a, intent, status, checks, reports, now, answer=""):
                     fact(tr("Idle"), esc(idle)),
                     fact(tr("Tokens"), esc(tr("%s new · %s cache reads") % (fmt_tokens(tok["new"]), fmt_tokens(tok["cache"])) if tok else tr("unknown"))),
                     fact(tr("Context"), ctx)]),
+           "<h3>%s</h3>%s" % (esc(tr("Remote workers")), remote_list(a["remote"], now, True)) if a.get("remote") else "",
            esc(tr("Phases")), timeline(a["phases"], a.get("milestones") or [], a["phase"], now),
            esc(tr("current: %s%s · evidence: %s") % (phase, (tr(" for %s") % fmt_dur(now - a["phase_since"])) if a["phase_since"] else "",
                                                      a["phase_why"])),
@@ -3380,8 +3482,8 @@ def account_colors(s):
     """A colour per Claude account, in the order of config/claude-accounts so it stays put across
     refreshes; an account a worker reports that the list lacks comes after, in order of agents."""
     names = list(s.get("accounts") or [])
-    for a in s.get("agents") or []:
-        acc = a.get("account") or ""
+    agents = s.get("agents") or []
+    for acc in [a.get("account") or "" for a in agents] + [w["account"] for a in agents for w in a.get("remote") or []]:
         if acc and acc not in names:
             names.append(acc)
     return {a: ACCOUNT_COLORS[i % len(ACCOUNT_COLORS)] for i, a in enumerate(names)}
@@ -3424,8 +3526,41 @@ def deck_tools(hands, now):
         h["tool"] = DECK_TOOLS[i % len(DECK_TOOLS)]
         if h["off"] or h["crew"] in ("done", "paused"):
             h["pace"] = "still"
-        else:
-            h["pace"] = "busy" if h["last"] is not None and now - h["last"] <= BUSY_FOR else "slow"
+        else:                       # a remote worker has no transcript here: working is all that is known
+            busy = h.get("remote") or (h["last"] is not None and now - h["last"] <= BUSY_FOR)
+            h["pace"] = "busy" if busy else "slow"
+
+
+def remote_ship_id(task, wid):
+    """A remote worker's id on the ship: unique across the tasks, stable across refreshes and safe
+    in the page's selectors, whatever its writer put in the id."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", wid)[:40]
+    if safe != wid:
+        safe += "-%08x" % zlib.crc32(wid.encode("utf-8"))
+    return "%s~%s" % (task, safe)
+
+
+def remote_hand(a, w, colors, necks):
+    """A task's remote worker as a hand aboard: on deck while it works, in the captain's line while it
+    waits for the captain, resting once finished, and under the question mark in a state shipmate
+    does not know."""
+    state, project = w["state"], a.get("project") or ""
+    flag = state == "waiting_on_you"
+    name = w["title"] or w["id"]
+    name = name if len(name) <= 28 else name[:27].rstrip() + "…"
+    hid = remote_ship_id(a["id"], w["id"])
+    return {"id": hid, "name": name, "tag": name, "title": w["title"], "crew": "remote", "kind": "hand",
+            "flag": flag, "why": [tr("a remote worker waits for you")] if flag else [], "project": project,
+            "place": "deck" if state in REMOTE_LABEL else "hatch", "color": colors.get(project, "#8a8a8a"),
+            "account": w["account"] or "", "neck": necks.get(w["account"] or ""), "phase": remote_label(state),
+            "off": state in REMOTE_FINISHED, "checks": None, "arrived": w["since"], "last": w["updated_at"],
+            "since": w["since"] if flag else None, "exact": True,
+            "remote": {"task": a["id"], "state": state, "url": w["url"], "pr": w["pr"]}}
+
+
+def ship_name(x):
+    """What the ship calls one aboard or queued: a remote worker by its title, the rest by id."""
+    return x.get("name") or x["id"]
 
 
 def ship_scene(s):
@@ -3453,6 +3588,7 @@ def ship_scene(s):
         h["since"] = agent_waiting_since(a) if h["flag"] else None
         h["exact"] = True
         (scouts if scout else hands).append(h)
+        hands.extend(remote_hand(a, w, colors, necks) for w in a.get("remote") or [])
     order = {p: i for i, p in enumerate(PLACES + ["hatch"])}
     hands.sort(key=lambda x: (order[x["place"]], x["id"]))
     scouts.sort(key=lambda x: (SCOUT_PLACES.index(x["place"]), x["id"]))
@@ -3485,7 +3621,7 @@ def ship_scene(s):
     for i, x in enumerate(line):
         x["line"], x["wait"] = i + 1, wait_text(x["since"], now, x["exact"])
         x["answer"] = marks.get(x["id"])
-        x["tag"] = "%d · %s · %s" % (x["line"], x["id"], x["wait"])
+        x["tag"] = "%d · %s · %s" % (x["line"], ship_name(x), x["wait"])
     deck_tools(hands, now)
     # the captain's queued decisions wait in the captain's line, in the cabin; the rest of the queue is on the pier
     for q in queue:
@@ -4682,8 +4818,15 @@ def hand_title(h):
     """What a hand's tooltip says: who, where and why, and its place in the captain's line."""
     state = tr("; off duty") if h["off"] else ""
     where = TOOL_TEXT.get(h.get("tool")) if h["place"] == "deck" and h.get("tool") else PLACE_TEXT[h["place"]]
-    title = "%s · %s · %s (%s%s)%s" % (h["id"], h["project"] or tr("no project"), tr(where), h["phase"], state,
+    rw = h.get("remote")
+    if rw:
+        where, state = tr("remote worker of %s") % rw["task"], ""
+    else:
+        where = tr(where)
+    title = "%s · %s · %s (%s%s)%s" % (ship_name(h), h["project"] or tr("no project"), where, h["phase"], state,
                                        tr("; needs the captain: ") + "; ".join(h["why"]) if h["flag"] else "")
+    if rw:
+        title += "".join(" · " + x for x in (h["account"], pr_text(rw["pr"]) if rw["pr"] else "") if x)
     if h.get("kind") == "queue":
         title += " · %s%s" % (", ".join(h["why"]), (" · " + h["title"]) if h.get("title") else "")
     if h.get("line"):
@@ -5055,7 +5198,7 @@ def captain_title(sc):
     if not cap["busy"]:
         return tr("the captain, off duty: nothing waits on a decision")
     o = cap["oldest"]
-    return tr("the captain: %d waiting, the longest %s for %s") % (cap["waiting"], o["id"], o["wait"])
+    return tr("the captain: %d waiting, the longest %s for %s") % (cap["waiting"], ship_name(o), o["wait"])
 
 
 def draw_cabin(sc, lay, tags):
@@ -5104,7 +5247,7 @@ def draw_cabin(sc, lay, tags):
     if busy:
         o = sc["captain"]["oldest"]
         n = sc["captain"]["waiting"]
-        balloon(tags, x + 9, ctop - 1, [tr("%d waiting for you") % n, tr("longest: %s, %s") % (o["id"], o["wait"])])
+        balloon(tags, x + 9, ctop - 1, [tr("%d waiting for you") % n, tr("longest: %s, %s") % (ship_name(o), o["wait"])])
     numbers = []
     seated = set(lay["seated"])
     for h in sc["line"]:
@@ -5147,7 +5290,7 @@ def door_crowd(crowd, cx1):
     w = 4 + 3 * len(label)
     bx, by = dx + 5 - w // 2, top + 2
     title = tr("%d more in line at the door, numbers %d to %d: %s. Click to find them in the log.") % (
-        len(crowd), crowd[0]["line"], crowd[-1]["line"], ", ".join(x["id"] for x in crowd))
+        len(crowd), crowd[0]["line"], crowd[-1]["line"], ", ".join(ship_name(x) for x in crowd))
     return ('<g class="sm-crowd" data-action="crowd" data-crowd="%s" tabindex="0" role="button" aria-label="%s"><title>%s</title>%s'
             '<g class="sm-num"><rect x="%d" y="%d" width="%d" height="7" rx="3.5"/><text x="%.1f" y="%.1f">%s</text></g></g>'
             % (esc(" ".join(x["id"] for x in crowd)), esc(title), esc(title), p.svg(), bx, by, w, bx + w / 2.0, by + 5.3, label))
@@ -5812,7 +5955,7 @@ STAGES = [
                                           "bucket for each hour it waits, up to four"),
     ("hatch", "stand", "phase unknown", "under a question mark: no sign of its phase yet"),
     ("scouts", "scroll", "scouts", "in a skiff: rowing out to explore, back with the map, then moored at the pier with the report"),
-    ("off", "rest", "off duty", "sitting with the dice: paused, or quiet for a while"),
+    ("off", "rest", "off duty", "sitting with the dice: paused, quiet for a while, or a remote worker that finished or failed"),
     ("slot", "cards", "waiting for a slot", "at a card table on the pier, or at the tavern bench when queued before today: "
                                             "waits for a free build slot or lane"),
     ("board", "stand", "ready to board", "at the foot of the gangplank with a sea bag: queued, and nothing holds it"),
@@ -5849,7 +5992,7 @@ def stage_chips(sc):
             continue
         name, where = tr(name), tr(where)
         desc = "%s: %s. %s" % (name[0].upper() + name[1:], where,
-                               (tr("Now: %s.") % ", ".join(x["id"] for x in who)) if who else tr("Nobody now."))
+                               (tr("Now: %s.") % ", ".join(ship_name(x) for x in who)) if who else tr("Nobody now."))
         out.append('<button type="button" class="sm-chip%s" data-stage="%s" data-desc="%s" aria-pressed="false"%s>%s<span>%s</span><b>%d</b></button>'
                    % (" sm-chip--red" if key == "flag" else "", key, esc(desc), "" if who else " disabled",
                       flag_icon(1) if pose is None else hammock_icon(1) if pose == "hammock" else pose_icon(pose, 1), esc(name), len(who)))
@@ -5862,18 +6005,22 @@ def captain_log(sc):
     if cap["busy"]:
         o = cap["oldest"]
         say = tr("%d waits on my word. The longest, %s, has waited %s." if cap["waiting"] == 1 else
-                 "%d wait on my word. The longest, %s, has waited %s.") % (cap["waiting"], o["id"], o["wait"])
+                 "%d wait on my word. The longest, %s, has waited %s.") % (cap["waiting"], ship_name(o), o["wait"])
         cards = []
         for x in sc["line"]:
             if x["kind"] == "queue":
                 icon, what, why = pose_icon("stand", 2, x["color"]), tr("queued, %s") % (x["repo"] or tr("no project")), x["hold"] or ", ".join(x["why"])
+            elif x.get("remote"):
+                icon, why = pose_icon("stand", 2, x["color"]), x["why"][0]
+                what = "%s, %s" % (tr("remote worker of %s") % x["remote"]["task"], x["project"] or tr("no project"))
             else:
                 pose = "scroll" if x["kind"] == "scout" else PLACE_POSE.get(x["place"], "stand")
                 said = x["why"][1:] if x["crew"] in CAPTAIN_STATES else x["why"]      # the open line says more than the crew state
                 icon, what, why = pose_icon(pose, 2, x["color"]), "%s, %s" % (x["phase"], x["project"] or tr("no project")), (said or x["why"])[0]
             cards.append('<button type="button" class="sm-logcard" data-id="%s" title="%s"><span class="sm-logcard__n">%d</span>%s'
                          '<span class="sm-logcard__body"><b>%s</b><span>%s</span><em>%s</em></span><span class="sm-logcard__wait">%s</span>%s</button>'
-                         % (esc(x["id"]), esc("%s: %s" % (x["id"], why)), x["line"], icon, esc(x["id"]), esc(what), esc(why), esc(x["wait"]),
+                         % (esc(x["id"]), esc("%s: %s" % (ship_name(x), why)), x["line"], icon, esc(ship_name(x)), esc(what),
+                            esc(why), esc(x["wait"]),
                             '<span class="sm-logcard__ans">%s</span>' % answer_pill(x["answer"]) if x.get("answer") else ""))
         body = "".join(cards)
     else:
@@ -6061,6 +6208,23 @@ def demo_snapshot(now=None, moved=False):
     }
 
 
+def demo_remote(snap):
+    """Gives the demo's paused task remote workers: its work runs elsewhere."""
+    now = snap["now"]
+
+    def worker(wid, title, state, account, ago, pr=None):
+        return {"id": wid, "title": title, "state": state, "account": account, "updated_at": now - ago, "since": now - ago,
+                "url": "https://remote.example/demo/%s" % wid,
+                "pr": "https://forge.example/demo/lighthouse-web/pull/%d" % pr if pr else None}
+
+    next(a for a in snap["agents"] if a["id"] == "DEMO-DARK")["remote"] = [
+        worker("palette", "Pick the dark palette", "working", "account-a", 40),
+        worker("legends", "Repaint the chart legends", "waiting_on_you", "account-b", 15 * 60),
+        worker("toggle", "Add the theme toggle", "done", "account-a", 20 * 60, pr=41),
+    ]
+    return snap
+
+
 class DemoPanel:
     """`--demo`: serves demo_snapshot() in place of a home, a moment later every other refresh; the
     add form queues nothing."""
@@ -6077,7 +6241,7 @@ class DemoPanel:
     def snapshot(self):
         # the made-up home changes every refresh between two moments, so the ship has moves to show
         now = time.time()
-        snap = demo_snapshot(now, moved=int(now // REFRESH_SECONDS) % 2 == 1)
+        snap = demo_remote(demo_snapshot(now, moved=int(now // REFRESH_SECONDS) % 2 == 1))
         for tid, rows in self.sent.items():
             snap["answers"].setdefault(tid, []).extend(rows)
         self.last = snap
@@ -6088,6 +6252,7 @@ class DemoPanel:
 
     def detail(self, tid):
         snap, now = self.recent(), time.time()
+        tid = tid.partition("~")[0]
         answer = answer_section(tid, captain_asks(snap, tid) or [], snap["answers"].get(tid, []), self.token, now)
         a = next((x for x in snap["agents"] if x["id"] == tid), None)
         if a is not None:

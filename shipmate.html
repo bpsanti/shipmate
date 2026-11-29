@@ -1113,6 +1113,7 @@
     if (e.key === "Escape" && !drawer.hidden) { close(); return; }
     var crowd = e.target.closest && e.target.closest(".sm-crowd");
     if (crowd && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toLog(crowd.getAttribute("data-crowd")); return; }
+    if (e.target.closest && e.target.closest("a")) return;     // a link inside a card is followed
     var card = e.target.closest && e.target.closest(OPENS);
     if (card && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDetail(card.getAttribute("data-id")); }
   });
