@@ -13,7 +13,8 @@ refresh:
                 timeline, latest status lines, remote workers, PR checks (cached), tokens, context,
                 idle time, report link; for an item waiting on the captain, a form to
                 answer the decision and the answers sent with firstmate's replies
-  remote        workers a task runs elsewhere, read from state/<id>.remote.jsonl: listed on the
+  remote        workers a task runs elsewhere, read from state/<id>.remote.jsonl and from the kharos
+                lines of state/<id>.status: listed on the
                 task's card and drawer, and drawn as hands on the ship
   usage         tokens per day and per delivered task, folded under the board
   ship view     the same snapshot drawn as one ship, cut away, that zooms and pans: agents
@@ -761,7 +762,7 @@ def live_agents(cfg, index, crew_cache, backlog_by_id):
             "context": ctx, "context_limit": window if ctx is not None else None, "context_how": window_how,
             "last_activity": max((fd.last for fd in fds if fd.last), default=None),
             "decisions": open_decisions(status),
-            "remote": read_remote(os.path.join(cfg.home, "state", tid + ".remote.jsonl"), time.time()),
+            "remote": task_remote(os.path.join(cfg.home, "state", tid + ".remote.jsonl"), status, time.time()),
         })
     return out
 
@@ -783,9 +784,9 @@ def open_decisions(status):
 
 # ---------------------------------------------------------------- remote workers
 #
-# A task may run its work elsewhere. Whatever runs it appends to state/<id>.remote.jsonl one JSON
-# object per line, each a full snapshot of one worker; the README documents the format. shipmate
-# knows only that format, never who wrote it.
+# A task may run its work elsewhere. Two records in the home tell of it, and the README documents
+# both: state/<id>.remote.jsonl, one JSON object per line, each a full snapshot of one worker,
+# whoever writes it; and the lines kharos appends to state/<id>.status about its cloud sessions.
 
 REMOTE_LABEL = {"working": "working", "waiting_on_you": "waiting for you", "done": "done", "failed": "failed"}
 REMOTE_TONE = {"working": "online", "waiting_on_you": "danger", "done": "info", "failed": "danger"}
@@ -842,7 +843,96 @@ def read_remote(path, now):
         was = by.get(w["id"])
         w["since"] = was["since"] if was and was["state"] == w["state"] else w["updated_at"]
         by[w["id"]] = w
-    return [w for w in by.values() if w["state"] not in REMOTE_FINISHED or now - w["updated_at"] <= REMOTE_LINGER]
+    return [w for w in by.values() if remote_shown(w, now)]
+
+
+def remote_shown(w, now):
+    return w["state"] not in REMOTE_FINISHED or now - w["updated_at"] <= REMOTE_LINGER
+
+
+# kharos writes `{verb} [key=kharos-<session>] [at=<epoch>]: kharos <session> ...`; only its
+# needs-decision, blocked and resolved lines carry the key.
+RE_KHAROS_TEXT = re.compile(r"^kharos (k-\d{4,}) (.*)$")
+RE_KHAROS_KEY = re.compile(r"^kharos-(k-\d{4,})$")
+RE_KHAROS_OPENED = re.compile(r"^cloud session opened \((.*)\)(?: https://\S+)?$")
+RE_KHAROS_ENDED = re.compile(r"^(?:finished(?::| PR | no PR$)|closed because )")
+RE_KHAROS_GOING = re.compile(r"^opened a pull request \(|\bkharos asked (?:it|the session) whether it finished\b")
+RE_KHAROS_PAGE = re.compile(r"https://claude\.ai/code/session_[A-Za-z0-9_]+")
+RE_KHAROS_PR = re.compile(r"(?<!\S)PR (%s)(?!\S)" % RE_PR.pattern)
+
+
+def kharos_line(s):
+    """(session, state, title, text) of one status line about a kharos session, or None for any
+    other line. `state` is None when the line leaves the session's state as it is; `text` is None
+    for a `resolved` line someone else wrote under the session's key."""
+    verb = s["state"]
+    mk = RE_KHAROS_KEY.match(s.get("key") or "")
+    mt = RE_KHAROS_TEXT.match(s["text"])
+    if mk and verb == "resolved" and not (mt and mt.group(1) == mk.group(1)
+                                          and (RE_KHAROS_ENDED.match(mt.group(2)) or mt.group(2).startswith("is back to "))):
+        return mk.group(1), "unblocked", None, None
+    if not mt or (mk and mk.group(1) != mt.group(1)):
+        return None
+    wid, rest = mt.group(1), mt.group(2)
+    if verb == "working":
+        opened = RE_KHAROS_OPENED.match(rest)
+        # a local worker also writes `working: kharos <session> ...` about its own waits
+        if not rest.startswith("cloud session opened"):
+            return None
+        return wid, "working", opened.group(1) if opened else None, rest
+    if verb in ("needs-decision", "blocked"):
+        return (wid, "waiting_on_you", None, rest) if mk else None
+    if verb in ("resolved", "note"):
+        if verb == "resolved" and not mk:
+            return None
+        if RE_KHAROS_ENDED.match(rest):
+            return wid, "done", None, rest
+        if verb == "resolved":
+            return wid, "working", None, rest
+        return (wid, None, None, rest) if RE_KHAROS_GOING.search(rest) else None
+    if verb in REMOTE_FINISHED:
+        return wid, verb, None, rest
+    return None
+
+
+def kharos_workers(status, now):
+    """The kharos cloud sessions a task's status lines tell of, as read_remote gives workers: the
+    latest line per session decides the state, and the title, page and PR come from any of them."""
+    by = {}
+    for s in status:
+        line = kharos_line(s)
+        if line is None or s["at"] is None:
+            continue
+        wid, state, title, text = line
+        w = by.get(wid)
+        if state == "unblocked":                    # closes an open notice, and says nothing else
+            if not w or w["state"] != "waiting_on_you":
+                continue
+            state = "working"
+        if w is None:
+            w = by[wid] = {"id": wid, "title": "", "state": None, "url": None, "account": None, "pr": None,
+                           "updated_at": s["at"], "since": s["at"]}
+            state = state or "working"
+        if title:
+            w["title"] = remote_text(title)
+        if text is not None:
+            pages = RE_KHAROS_PAGE.findall(text)
+            w["url"] = pages[-1] if pages else w["url"]
+            # a question may name any PR; kharos's own come in its other lines
+            prs = [] if s["state"] == "needs-decision" else RE_KHAROS_PR.findall(text)
+            w["pr"] = remote_url(prs[-1]) if prs else w["pr"]
+        if state:                                   # a note that the session goes on changes no state
+            if state != w["state"]:
+                w["since"] = s["at"]
+            w["state"], w["updated_at"] = state, s["at"]
+    return [w for w in by.values() if remote_shown(w, now)]
+
+
+def task_remote(path, status, now):
+    """A task's workers from both records; on the same id the remote file stands."""
+    workers = read_remote(path, now)
+    ids = {w["id"] for w in workers}
+    return workers + [w for w in kharos_workers(status, now) if w["id"] not in ids]
 
 
 def remote_label(state):

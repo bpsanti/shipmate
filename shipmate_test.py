@@ -420,6 +420,111 @@ class TestRemoteWorkers(Base):
         self.assertIn("Pick the dark palette", panel.detail("DEMO-DARK~palette"))
 
 
+def page(session):
+    return "https://claude.ai/code/session_%s" % session
+
+
+KHAROS_LINES = [
+    "working [at=1795964140]: kharos k-9010 cloud session opened (kharos-live a controle sem hook) " + page("01Pb9MiKefa9Yw3E6J9Q6omZ"),
+    "blocked [key=kharos-k-9006] [at=1795963911]: kharos k-9006 the session reported that it failed; kharos collected its final report " + page("01Pb9MiFsEzeDiX3syqnpr8n"),
+    "blocked [key=kharos-k-9008] [at=1795963924]: kharos k-9008 the environment reported an error (setup or clone) " + page("01Pb9MiH9anPuX4iHYtiSYia"),
+    "blocked [key=kharos-k-9010] [at=1795964169]: kharos k-9010 waiting permission: permission request for Write (a reason kharos cannot tell) with no answer for 0 min " + page("01Pb9MiKefa9Yw3E6J9Q6omZ"),
+    "needs-decision [key=kharos-k-0104] [at=1795964284]: kharos k-0104 asks: PR 4396 is blocked. The permission check refused to record a signature. It also refused the push, which the pre-push scope check needs for product-form.m",
+    "needs-decision [key=kharos-k-0105] [at=1795961657]: kharos k-0105 asks: D214.N2 not signed: the checker needs evidence as answers#<id>. Nothing pushed. Send",
+    "needs-decision [key=kharos-k-9005] [at=1795963858]: kharos k-9005 asks: Teste do monitor: responder A (azul) ou B (verde)? " + page("01Pb9MiFo3jyBv68FU1qtyhG"),
+    "note [at=1795963151]: kharos k-0100 its turn closed without the end mark, with nothing left that could wake it: kharos asked it whether it finished " + page("01Pb9MiJmyKq3kTh4aE8gUKG"),
+    "note [at=1795963379]: kharos k-0105 opened a pull request (catalog-sign-n2) PR https://github.com/o/r/pull/5122",
+    "note [at=1795963393]: kharos k-0105 finished PR https://github.com/o/r/pull/5122",
+    "note [at=1795963542]: kharos k-9002 queued for a free slot (kharos-live s1 marca (fila)): every watch.max_open slot is taken (1 of 1); it fires by itself when one frees",
+]
+KHAROS_NOW = 1795964300
+
+
+class TestKharosSessions(Base):
+    """The kharos lines of state/<task>.status."""
+
+    def read(self, *lines, **kw):
+        self.status("TASK-A", lines)
+        status = shipmate.read_status(os.path.join(self.home, "state", "TASK-A.status"))
+        return {w["id"]: w for w in shipmate.kharos_workers(status, kw.get("now", KHAROS_NOW))}
+
+    def test_the_sample_lines(self):
+        got = self.read(*KHAROS_LINES)
+        self.assertEqual({k: w["state"] for k, w in got.items()}, {
+            "k-9010": "waiting_on_you", "k-9006": "waiting_on_you", "k-9008": "waiting_on_you",
+            "k-0104": "waiting_on_you", "k-0105": "done", "k-9005": "waiting_on_you", "k-0100": "working"})
+        self.assertEqual((got["k-9010"]["title"], got["k-9010"]["url"], got["k-9010"]["since"]),
+                         ("kharos-live a controle sem hook", page("01Pb9MiKefa9Yw3E6J9Q6omZ"), 1795964169))
+        self.assertEqual((got["k-0105"]["title"], got["k-0105"]["pr"]), ("", "https://github.com/o/r/pull/5122"))
+        self.assertEqual((got["k-0104"]["url"], got["k-0104"]["pr"]), (None, None))
+
+    def test_a_title_with_parentheses(self):
+        got = self.read("working [at=1795963750]: kharos k-9002 cloud session opened (kharos-live s1 marca (fila)) " + page("x"))
+        self.assertEqual(got["k-9002"]["title"], "kharos-live s1 marca (fila)")
+        got = self.read("working [at=1795963750]: kharos k-9003 cloud session opened (cut off " + page("x"))
+        self.assertEqual((got["k-9003"]["state"], got["k-9003"]["title"]), ("working", ""))
+
+    def test_the_latest_line_decides(self):
+        opened = "working [at=1795961390]: kharos k-0103 cloud session opened (sign) " + page("a")
+        asks = "needs-decision [key=kharos-k-0103] [at=1795961500]: kharos k-0103 asks: see PR https://github.com/o/r/pull/1 ?"
+        back = "resolved [key=kharos-k-0103] [at=1795961600]: kharos k-0103 is back to running"
+        asked = "note [at=1795961700]: kharos k-0103 its turn closed without a declaration, on two reads: kharos asked it whether it finished " + page("a")
+        w = self.read(opened, asks)["k-0103"]
+        self.assertEqual((w["state"], w["pr"], w["since"]), ("waiting_on_you", None, 1795961500))
+        self.assertEqual(self.read(opened, asks, asked)["k-0103"]["state"], "waiting_on_you")
+        w = self.read(opened, asks, back, asked)["k-0103"]
+        self.assertEqual((w["state"], w["title"], w["since"], w["updated_at"]), ("working", "sign", 1795961600, 1795961600))
+        answered = "resolved [key=kharos-k-0103] [at=1795961800]: answered: go on"
+        self.assertEqual(self.read(opened, asks, answered)["k-0103"]["state"], "working")
+        done = "resolved [key=kharos-k-0103] [at=1795961900]: kharos k-0103 finished no PR"
+        self.assertEqual(self.read(opened, asks, done, answered)["k-0103"]["state"], "done")
+
+    def test_the_ends(self):
+        for line, state in (
+                ("done [at=1795964000]: kharos k-0001 finished: all in PR https://github.com/o/r/pull/2 FIM faltou=nada: x", "done"),
+                ("failed [at=1795964000]: kharos k-0001 the session reported that it failed " + page("a"), "failed"),
+                ("note [at=1795964000]: kharos k-0001 closed because the pull request it opened, https://github.com/o/r/pull/2, "
+                 "was merged, and it sits idle PR https://github.com/o/r/pull/2", "done"),
+                ("resolved [key=kharos-k-0001] [at=1795964000]: kharos k-0001 finished PR https://github.com/o/r/pull/2", "done")):
+            self.assertEqual(self.read(line)["k-0001"]["state"], state, line)
+            self.assertEqual(self.read(line, now=1795964000 + 3600)["k-0001"]["state"], state)
+            self.assertEqual(self.read(line, now=1795964000 + 3601), {})
+
+    def test_any_other_line_changes_nothing(self):
+        opened = "working [at=1795964000]: kharos k-0001 cloud session opened (a)"
+        before = self.read(opened)
+        self.assertEqual(self.read(
+            opened,
+            "working [at=1795964001]: kharos plugin checkout now at origin/main",
+            "working [at=1795964002]: 3 sessions launched: k-0001 " + page("b"),
+            "working [at=1795964003]: kharos k-0001 still running; PR https://github.com/o/r/pull/7",
+            "paused [at=1795964004]: kharos k-0001 (P5) queued, 20/20 slots taken",
+            "blocked [at=1795964005]: kharos k-0001 does not answer",
+            "resolved [at=1795964006]: k-0001 fired",
+            "resolved [key=kharos-k-0001] [at=1795964007]: answered: see " + page("c"),
+            "note [at=1795964008]: kharos k-0001 something new",
+            "note: kharos k-0001 finished no PR",
+            "done [at=1795964009]: PR https://github.com/o/r/pull/8",
+            "resolved [key=kharos-k-0002] [at=1795964010]: expected, closed",
+            "garbage"), before)
+
+    def test_the_sessions_are_the_tasks_hands(self):
+        now = int(time.time())
+        self.meta("TASK-A")
+        self.status("TASK-A", ["working [at=%d]: kharos k-0001 cloud session opened (Cloud work) %s" % (now - 60, page("a")),
+                               "needs-decision [key=kharos-k-0002] [at=%d]: kharos k-0002 asks: A or B? %s" % (now - 30, page("b"))])
+        write(os.path.join(self.home, "state", "TASK-A.remote.jsonl"), record("w1", "working", 10, now) + "\n")
+        panel = shipmate.Panel(self.cfg)
+        snap = panel.snapshot()
+        self.assertEqual([w["id"] for w in snap["agents"][0]["remote"]], ["w1", "k-0001", "k-0002"])
+        board = shipmate.render_blocks(snap)["board"]
+        for text in ("Cloud work", "k-0002", 'href="%s"' % page("a"), "waiting for you"):
+            self.assertIn(text, board)
+        hands = {h["name"]: h for h in shipmate.ship_scene(snap)["hands"] if h.get("remote")}
+        self.assertEqual((hands["Cloud work"]["place"], hands["k-0002"]["flag"]), ("deck", True))
+        self.assertIn('href="%s"' % page("b"), panel.detail(hands["k-0002"]["id"]))
+
+
 class TestTranscripts(Base):
     def test_tokens_only_after_spawn_once_per_message_with_subagents(self):
         old = Transcript()                       # an earlier task in the same pooled folder
