@@ -141,7 +141,7 @@ Text read from the home's records (task titles, status lines, hold reasons, note
 | Account bars | `quota-axi --provider claude --full --json --no-credential-refresh`, with `QUOTA_AXI_CLAUDE_PROFILES` set to the non-`ordinary` entries of `config/claude-accounts`, cached 60 s. The bar is the `all_models` effective remaining percentage; the reset is the limiting window's; the projection is quota-axi's runway. Account e-mail and identity are never shown; an account is named by its config directory. |
 | Agent rows | `state/<id>.meta` (project, model, effort, account, worktree, spawn time; the account also colours a hand's neckerchief in the ship view), `state/<id>.status`, `bin/fm-crew-state.sh <id>` (cached 20 s), task titles from `bin/fm-tasks-axi.sh list`. |
 | Agent tokens | The worker's Claude Code transcripts in the worktree's project folder, plus their subagent transcripts. Only messages after the task's spawn count, because a pooled worktree's folder also holds earlier tasks' sessions. Each message counts once (one message is written as several lines). |
-| Remote workers | `state/<id>.remote.jsonl`, written by whatever runs a task's work elsewhere (see [Remote workers](#remote-workers)). |
+| Remote workers | `state/<id>.remote.jsonl`, written by whatever runs a task's work elsewhere, and the lines [kharos](https://github.com/bpsanti/kharos) appends to `state/<id>.status` about its cloud sessions (see [Remote workers](#remote-workers)). |
 | Queue | `bin/fm-tasks-axi.sh list` (held, hold date, blocked-by) and `config/project-capacity` with the live task records that hold a place. |
 | Home lanes | `bin/fm-capacity.sh` (its first `capacity:` line), read at most every 20 s and only when the home has a `config/lane-capacity`; without that file the script sets no target and shipmate does not run it. A queued task nothing else holds waits for a lane (`home lanes n/n`) when it reports no free lane. |
 | How long a queued task has waited for the captain | The `Captain hold set:` time that `bin/fm-captain-hold.sh` writes first in a held task's body, read with `bin/fm-tasks-axi.sh list --state queued --fields held,body` only while some queued task is held; without that line, the day the task was created. |
@@ -156,8 +156,9 @@ New tokens are input plus cache writes plus output; cache reads are shown apart.
 ## Remote workers
 
 A task may run its work somewhere else, so that its local session sits idle while the real work happens there.
-shipmate shows those workers when something writes them to the home: any tool that runs work elsewhere can write this format.
-shipmate only reads it.
+shipmate shows those workers from two records in the home, and only reads them: a file of its own format, which any tool that runs work elsewhere can write, and the status lines of kharos.
+
+### The remote file
 
 The file is `state/<task>.remote.jsonl` in the home, next to the task's `state/<task>.status`.
 It holds one JSON object per line and is append-only: each line is a full snapshot of one worker at one moment, and the latest line per `id` wins.
@@ -182,10 +183,37 @@ It holds one JSON object per line and is append-only: each line is a full snapsh
 - Unknown fields are ignored.
 - A malformed line is skipped, so the worker's earlier line stands: one that is not a JSON object, has another `v`, or lacks an `id`, a `state` or a UTC `updated_at`.
 - A `url` or `pr` that is not an `https://` URL is dropped, and the worker is still shown.
-- `done` and `failed` workers stay for one hour after `updated_at`, then leave the page; the others stay as long as their latest line says so.
-- Workers show only while their task is on the board, that is while it has its `state/<task>.meta`.
 
 A writer appends each line whole, ending in a newline, whenever a worker changes.
+
+### kharos sessions in the status file
+
+[kharos](https://github.com/bpsanti/kharos) launches Claude Code cloud sessions, and its `firstmate` output appends a line per event to the launching task's `state/<task>.status`, in the format its `docs/outputs.md` describes.
+Each session named there (`kharos k-0001 ...`) is a worker of that task, and the latest line about it decides its state:
+
+| Status line | Worker state |
+| --- | --- |
+| `working` saying the cloud session opened | `working` |
+| `needs-decision` or `blocked` with `[key=kharos-<session>]` | `waiting_on_you` |
+| `resolved` with that key | `working`, or `done` when it says the session finished or was closed |
+| `note` saying the session finished or was closed | `done` |
+| `note` about a pull request or the missing end mark | unchanged; `working` when it is the first line about the session |
+| `done`, `failed` | `done`, `failed` |
+
+- A `resolved` line someone else wrote under a session's key only takes it out of `waiting_on_you`.
+- A session that failed while another worker owns the status file is written by kharos as `blocked`, so it shows as `waiting_on_you`.
+- Any other line changes nothing, such as a queued session's `note`, which makes no worker until the session opens.
+- The title comes from the line that says the session opened (otherwise the session id is shown), the page from the latest `https://claude.ai/code/session_...` URL, and the PR from the latest `PR <url>`.
+- A line without `[at=<epoch>]` is ignored.
+- These workers have no account.
+- A session that ends without kharos writing a line about it stays in its last state while the task is on the board.
+- When both records carry the same id, the remote file stands.
+
+### On the page
+
+Workers from either record look and behave the same.
+`done` and `failed` workers stay for one hour after their last update, then leave the page; the others stay as long as their record says so.
+Workers show only while their task is on the board, that is while it has its `state/<task>.meta`.
 
 On the board, the task's card lists its workers with state, title, account, page link and PR, those in `waiting_on_you` first and marked in red.
 The task's drawer lists them too, with when each was last updated.
@@ -245,7 +273,7 @@ Apart from the answer form described below, everything in it is read-only and co
 | Title and the captain's intent | the backlog title, and the `Captain's intent` section of `data/<task>/brief.md` |
 | Phase timeline with the time of each milestone | the same evidence as the card's phase: spawn time, first edit or commit in the worktree, PR URL, first CI read, `done` |
 | Latest status lines | the last 8 lines of `state/<task>.status`, newest first |
-| Remote workers | `state/<task>.remote.jsonl` (see [Remote workers](#remote-workers)) |
+| Remote workers | `state/<task>.remote.jsonl` and the kharos lines of `state/<task>.status` (see [Remote workers](#remote-workers)) |
 | PR with its state and checks | `gh pr view <url> --json state,isDraft,statusCheckRollup`, read when a drawer opens, and in the background for every ship agent with its PR open, at most every 120 s per PR in all (GitHub PRs only); a page never waits for that background read |
 | Project, model, effort, account, harness | `state/<task>.meta` |
 | Tokens, and the worker's context against its window | the task's transcripts, as on the card; the window is inferred like firstmate's |
